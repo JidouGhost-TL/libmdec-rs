@@ -27,6 +27,11 @@ pub const DATA_IN_FIFO_CAPACITY: usize = 32;
 /// 24-bit 8×8 sub-block or two 32-word 15-bit 8×8 sub-blocks).
 pub const DATA_OUT_FIFO_CAPACITY: usize = 64;
 
+/// [PSX-SPX] lists a maximum MDEC block size of `0x20` words in request mode (`SyncMode=1`).
+///
+/// [PSX-SPX]: https://psx-spx.consoledev.net/dmachannels/#1f801084hn10h-d_bcr-dma-block-control-channel-06-rw
+const MAX_DMA_BLOCK_WORDS: usize = 32;
+
 /// Fixed-capacity ring buffer of `u32` words (zero heap allocation).
 #[derive(Debug, Clone)]
 struct WordFifo<const N: usize> {
@@ -122,6 +127,8 @@ impl<const N: usize> WordFifo<N> {
 enum ActiveCommand {
     Idle,
     DecodeMacroblock,
+    // The RLE coefficients are complete. Keep them until the tile fits in Data-Out.
+    OutputPending,
     SetQuantTable { color: bool, index: usize },
     SetScaleTable { index: usize },
 }
@@ -313,14 +320,37 @@ impl MdecDevice {
     #[must_use]
     #[inline]
     pub fn dma_in_ready(&self) -> bool {
-        self.dma_in_enable && self.words_remaining > 0 && !self.in_fifo.is_full()
+        self.dma_in_ready_for(1)
+    }
+
+    /// Returns whether DMA0 can write a whole block of `words` 32-bit words
+    /// without waiting for the decoder to consume any more input.
+    #[must_use]
+    #[inline]
+    pub fn dma_in_ready_for(&self, words: usize) -> bool {
+        self.dma_in_enable
+            && words != 0
+            && words <= self.words_remaining as usize
+            && words <= self.in_fifo.free_space()
     }
 
     /// Returns `true` when DMA1 (MDECout) request is asserted.
     #[must_use]
     #[inline]
     pub fn dma_out_ready(&self) -> bool {
-        self.dma_out_enable && !self.out_fifo.is_empty()
+        self.dma_out_ready_for(1)
+    }
+
+    /// Returns whether DMA1 can read `words` 32-bit words without further input.
+    /// Reading the FIFO makes room for a pending tile during the transfer.
+    #[must_use]
+    #[inline]
+    pub fn dma_out_ready_for(&self, words: usize) -> bool {
+        let mut available = self.out_fifo.len;
+        if self.active_cmd == ActiveCommand::OutputPending {
+            available += self.words_per_output_block();
+        }
+        self.dma_out_enable && words != 0 && words <= available
     }
 
     /// Writes a 32-bit command or parameter word to `MDEC0` (`0x1F801820`).
@@ -370,7 +400,7 @@ impl MdecDevice {
                     self.active_cmd = ActiveCommand::SetScaleTable { index };
                 }
             }
-            ActiveCommand::DecodeMacroblock => {
+            ActiveCommand::DecodeMacroblock | ActiveCommand::OutputPending => {
                 if self.words_remaining == 0 {
                     return;
                 }
@@ -378,12 +408,6 @@ impl MdecDevice {
                     self.words_remaining -= 1;
                 }
                 self.step_decode();
-                if self.words_remaining == 0
-                    && self.in_fifo.is_empty()
-                    && self.pending_hi_halfword.is_none()
-                {
-                    self.active_cmd = ActiveCommand::Idle;
-                }
             }
         }
     }
@@ -394,13 +418,6 @@ impl MdecDevice {
     pub fn read_data(&mut self) -> u32 {
         let word = self.out_fifo.pop().unwrap_or(0);
         self.step_decode();
-        if self.active_cmd == ActiveCommand::DecodeMacroblock
-            && self.words_remaining == 0
-            && self.in_fifo.is_empty()
-            && self.pending_hi_halfword.is_none()
-        {
-            self.active_cmd = ActiveCommand::Idle;
-        }
         word
     }
 
@@ -409,7 +426,10 @@ impl MdecDevice {
     ///
     /// Returns the number of words consumed.
     pub fn dma_in(&mut self, words: &[u32]) -> usize {
-        if self.active_cmd != ActiveCommand::DecodeMacroblock {
+        if !matches!(
+            self.active_cmd,
+            ActiveCommand::DecodeMacroblock | ActiveCommand::OutputPending
+        ) {
             let mut written = 0;
             for &w in words {
                 if self.words_remaining == 0 || self.in_fifo.is_full() {
@@ -432,31 +452,45 @@ impl MdecDevice {
             self.step_decode();
         }
 
-        if self.words_remaining == 0
-            && self.in_fifo.is_empty()
-            && self.pending_hi_halfword.is_none()
-        {
-            self.active_cmd = ActiveCommand::Idle;
-        }
         written
+    }
+
+    /// Reads one decoded DMA1 word as `(word, byte_offset)`, or `None` if empty.
+    /// Add the signed offset to the channel's linear address for this write only.
+    /// Color tiles are interleaved by row in RAM. Monochrome output is linear.
+    pub fn dma_out_word(&mut self) -> Option<(u32, i32)> {
+        if self.out_fifo.is_empty() {
+            return None;
+        }
+        let byte_offset = if self.output_depth.is_mono() {
+            0
+        } else {
+            let tile_words = self.words_per_output_block() as i32;
+            // The decoder enqueues whole tiles. If the next tile is on the
+            // right, the FIFO tail is halfway through a left/right pair.
+            let tail = match self.current_block {
+                BlockId::Y2 | BlockId::Y4 => tile_words,
+                _ => 0,
+            };
+            let word = (tail - self.out_fifo.len as i32).rem_euclid(2 * tile_words);
+            let row_words = tile_words / 8;
+            let row = word / row_words;
+            let raster_row = (row % 8) * 2 + row / 8;
+            (raster_row - row) * row_words * 4
+        };
+        Some((self.read_data(), byte_offset))
     }
 
     /// Reads up to `out.len()` decoded words via DMA1 (MDECout), stopping when
     /// the Data-Out FIFO becomes empty.
     ///
-    /// Returns the number of words written into `out`.
+    /// Returns the number of words written into `out` in FIFO order.
+    /// Use [`Self::dma_out_word`] for each word's DMA1 byte offset.
     pub fn dma_out(&mut self, out: &mut [u32]) -> usize {
         let mut read = 0;
         while read < out.len() && !self.out_fifo.is_empty() {
             read += self.out_fifo.pop_into(&mut out[read..]);
             self.step_decode();
-            if self.active_cmd == ActiveCommand::DecodeMacroblock
-                && self.words_remaining == 0
-                && self.in_fifo.is_empty()
-                && self.pending_hi_halfword.is_none()
-            {
-                self.active_cmd = ActiveCommand::Idle;
-            }
         }
         read
     }
@@ -515,33 +549,43 @@ impl MdecDevice {
     /// Advances the internal RLE -> IDCT -> Color pipeline as far as available
     /// input halfwords and output FIFO capacity allow.
     fn step_decode(&mut self) {
-        if self.active_cmd != ActiveCommand::DecodeMacroblock {
-            return;
-        }
-
         loop {
-            // Check whether the next completed block will produce output, and if so,
-            // ensure the Data-Out FIFO has room before consuming input.
-            let produces_output = self.output_depth.is_mono()
-                || !matches!(self.current_block, BlockId::Cr | BlockId::Cb);
-            if produces_output && self.out_fifo.free_space() < self.words_per_output_block() {
-                break;
+            let chroma = !self.output_depth.is_mono()
+                && matches!(self.current_block, BlockId::Cr | BlockId::Cb);
+            let blocked = !chroma && self.out_fifo.free_space() < self.words_per_output_block();
+            match self.active_cmd {
+                ActiveCommand::DecodeMacroblock => {
+                    // Only decode ahead if DMA1 might need part of the next tile.
+                    if blocked && self.out_fifo.len >= MAX_DMA_BLOCK_WORDS {
+                        break;
+                    }
+                    let Some(hw) = self.pop_in_halfword() else {
+                        break;
+                    };
+                    let qt = if chroma {
+                        &self.quant_chroma
+                    } else {
+                        &self.quant_luma
+                    };
+                    if !self.rle.push_halfword(hw, qt) {
+                        continue;
+                    }
+                }
+                ActiveCommand::OutputPending => {}
+                _ => return,
             }
-
-            let hw = match self.pop_in_halfword() {
-                Some(h) => h,
-                None => break,
-            };
-
-            let qt = match (self.output_depth.is_mono(), self.current_block) {
-                (true, _) => &self.quant_luma,
-                (false, BlockId::Cr | BlockId::Cb) => &self.quant_chroma,
-                (false, _) => &self.quant_luma,
-            };
-
-            if self.rle.push_halfword(hw, qt) {
-                self.finish_current_block();
+            if blocked {
+                self.active_cmd = ActiveCommand::OutputPending;
+                return;
             }
+            self.finish_current_block();
+            self.active_cmd = ActiveCommand::DecodeMacroblock;
+        }
+        if self.words_remaining == 0
+            && self.in_fifo.is_empty()
+            && self.pending_hi_halfword.is_none()
+        {
+            self.active_cmd = ActiveCommand::Idle;
         }
     }
 
@@ -701,6 +745,44 @@ mod tests {
     use super::*;
     use crate::registers::{CMD_OPCODE_SHIFT, STAT_RESET_VALUE};
     use crate::rle::EOB_HALFWORD;
+
+    #[test]
+    fn rgb24_dma_reads_across_tile_boundaries() {
+        // Five macroblocks plus padding fit in one DMA0 burst. Each Y tile
+        // has a different grey level so dropped or repeated words are visible.
+        let eob = u32::from(EOB_HALFWORD) << 16;
+        let mut input = [eob | u32::from(EOB_HALFWORD); 32];
+        let mut dc = 0;
+        for mb in input.chunks_exact_mut(6) {
+            mb[..2].fill(eob); // Cr = Cb = 0
+            for y in &mut mb[2..] {
+                *y = eob | dc;
+                dc += 4;
+            }
+        }
+
+        let mut dev = MdecDevice::new();
+        dev.write_control(CTRL_ENABLE_DMA_IN | CTRL_ENABLE_DMA_OUT);
+        dev.write_command(
+            (1 << CMD_OPCODE_SHIFT)
+                | (HardwareDepth::Bit24.as_bits() << CMD_DEPTH_SHIFT)
+                | input.len() as u32,
+        );
+        assert_eq!(dev.dma_in(&input), input.len());
+
+        // The first read leaves 18 words in the FIFO and only 46 free slots.
+        // The next 30-word burst must still be able to start.
+        let mut output = [0; 20 * 48];
+        for burst in output.chunks_exact_mut(30) {
+            assert!(dev.dma_out_ready_for(burst.len()));
+            assert_eq!(dev.dma_out(burst), burst.len());
+        }
+        assert!(!dev.is_cmd_busy());
+        for (i, tile) in output.chunks_exact(48).enumerate() {
+            let grey = 128 + i as u8;
+            assert_eq!(tile, &[u32::from_le_bytes([grey; 4]); 48]);
+        }
+    }
 
     #[test]
     fn mdecstat_remaining_distinguishes_reset_from_completed_bit4_decode() {
